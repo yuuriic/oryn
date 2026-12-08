@@ -66,6 +66,15 @@ export class FakePeerConnection {
   readonly senders: { track: FakeTrack }[] = [];
   readonly setCodecPreferences = vi.fn();
   readonly config: RTCConfiguration;
+  /**
+   * Sem rota (só testes de recuperação): quando a conexão conectaria, ela falha `failAfterMs` depois, como uma falha de
+   * ICE. `null` (padrão): conecta como sempre.
+   */
+  static noRoute: ((pc: FakePeerConnection) => boolean) | null = null;
+  static failAfterMs = 1_000;
+  /** Candidatos locais depois da descrição (como num navegador): emitidos num timer, não dentro de setLocalDescription. */
+  static candidatesLater = false;
+  private failing = false;
 
   constructor(config: RTCConfiguration) {
     this.config = config;
@@ -86,7 +95,8 @@ export class FakePeerConnection {
   async setLocalDescription(desc: RTCSessionDescriptionInit): Promise<void> {
     this.localDescription = desc;
     this.setSignaling(desc.type === 'offer' ? 'have-local-offer' : 'stable');
-    this.emitCandidates();
+    if (FakePeerConnection.candidatesLater) setTimeout(() => this.connectionState !== 'closed' && this.emitCandidates(), 0);
+    else this.emitCandidates();
     this.maybeConnect();
   }
   async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
@@ -128,6 +138,18 @@ export class FakePeerConnection {
   private maybeConnect(): void {
     if (this.connectionState === 'closed' || this.connectionState === 'connected') return;
     if (this.localDescription && this.remoteDescription && this.signalingState === 'stable' && this.addedCandidates.length > 0) {
+      if (FakePeerConnection.noRoute?.(this)) {
+        if (this.failing) return;
+        this.failing = true;
+        setTimeout(() => {
+          if (this.connectionState === 'closed') return;
+          this.iceConnectionState = 'failed';
+          this.connectionState = 'failed';
+          this.oniceconnectionstatechange?.();
+          this.onconnectionstatechange?.();
+        }, FakePeerConnection.failAfterMs);
+        return;
+      }
       this.iceConnectionState = 'connected';
       this.connectionState = 'connected';
       this.oniceconnectionstatechange?.();
@@ -199,6 +221,10 @@ export class FakeSupabase {
   invokeFaults: InvokeFault[] = [];
   /** Falhas injetadas por RPC (próxima chamada). */
   rpcFaults = new Map<string, string>();
+  /** Falhas persistentes por RPC (indisponibilidade), até serem removidas. */
+  rpcOutage = new Map<string, string>();
+  /** Sinal publicado que não chega ao destino (perda no Realtime); o seq já foi consumido. */
+  dropSignal: ((envelope: SignalEnvelope) => boolean) | null = null;
   /** Entrega cada envelope publicado DUAS vezes (pelo menos uma vez). */
   duplicateDeliveries = false;
   /** Recusa a entrada no canal privado. */
@@ -285,6 +311,8 @@ export class FakeSupabase {
       rpc: async <T>(fn: string, args: Record<string, unknown>): Promise<RpcResult<T>> => {
         await Promise.resolve();
         this.calls.push({ user, fn, args });
+        const outage = this.rpcOutage.get(fn);
+        if (outage) return { data: null, error: outage };
         const fault = this.rpcFaults.get(fn);
         if (fault) {
           this.rpcFaults.delete(fn);
@@ -381,6 +409,7 @@ export class FakeSupabase {
       },
       publish: async (topic, envelope) => {
         this.published.push(envelope);
+        if (this.dropSignal?.(envelope)) return;
         this.deliver(topic, 'signal', envelope);
         if (this.duplicateDeliveries) this.deliver(topic, 'signal', envelope);
       },

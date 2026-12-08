@@ -315,6 +315,35 @@ describe('envio e recepção de sinais (Edge Function `signal`, nunca Broadcast 
   });
 });
 
+async function pairForChannel() {
+  const a = await joined(USERS.owner);
+  const b = await joined(USERS.member);
+  return { a, b, epoch: pairEpoch(a.s.session!, b.s.session!) };
+}
+
+describe('métricas de envio (sem conteúdo dos sinais)', () => {
+  it('429 do servidor é contado e repetido; espera na fila e espera do limite local são medidas', async () => {
+    const { a, epoch } = await pairForChannel();
+    server.invokeFaults = [{ status: 429, body: { error: 'rate-limited', retryable: true } }];
+    a.s.send({ type: 'signal', epoch, payload: { kind: 'offer', sdp } });
+    await settle();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    expect(a.s.counters.rateLimited).toBe(1);
+    expect(a.s.counters.sent).toBe(1);
+    expect(a.logs.some((l) => /429/.test(l))).toBe(true);
+    for (let i = 0; i < 40; i++) a.s.send({ type: 'signal', epoch, payload: cand(i) });
+    await settle();
+    await vi.advanceTimersByTimeAsync(12_000);
+    await settle();
+    expect(a.s.counters.rateWaits).toBeGreaterThan(0);
+    expect(a.s.counters.queueWaitMaxMs).toBeGreaterThanOrEqual(1_000);
+    expect(a.logs.some((l) => /esperou \d+ ms na fila de envio/.test(l))).toBe(true);
+    // Nada de SDP, candidato ou endereço no registro técnico.
+    expect(a.logs.join('\n')).not.toMatch(/v=0|candidate:|192\.0\.2\./);
+  });
+});
+
 describe('batimento e par que cai', () => {
   it('touch_session a cada 30 s; session-invalid encerra (4403)', async () => {
     const a = await joined(USERS.owner);
@@ -325,17 +354,58 @@ describe('batimento e par que cai', () => {
     expect(a.disconnects).toEqual([DISCONNECT.session]);
   });
 
-  it('uma falha genérica é tolerada; duas seguidas encerram (4408); um sucesso zera a contagem', async () => {
+  // C4: antes, duas falhas genéricas seguidas do batimento (30 s entre elas) encerravam a chamada inteira (4408), mesmo
+  // com a sessão ainda válida no servidor por até 90 s. Agora a falha é repetida logo, e só a indisponibilidade que
+  // passa da tolerância (75 s sem batimento aceito) encerra.
+  it('falhas passageiras seguidas são repetidas logo e não encerram; o sucesso zera a contagem', async () => {
+    const a = await joined(USERS.owner);
+    server.rpcFaults.set('touch_session', 'erro de rede qualquer');
+    await vi.advanceTimersByTimeAsync(30_000); // 1ª falha
+    expect(rpcs(USERS.owner, 'touch_session')).toHaveLength(1);
+    server.rpcFaults.set('touch_session', 'x');
+    await vi.advanceTimersByTimeAsync(5_000); // repetição em 5 s: 2ª falha seguida
+    expect(rpcs(USERS.owner, 'touch_session')).toHaveLength(2);
+    expect(a.disconnects).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10_000); // repetição em 10 s: aceita
+    expect(rpcs(USERS.owner, 'touch_session')).toHaveLength(3);
+    expect(a.logs).toContain('Batimento restabelecido depois de 2 falha(s).');
+    expect(a.s.counters.heartbeatFailed).toBe(2);
+    await vi.advanceTimersByTimeAsync(60_000); // de volta ao ritmo normal, sem repetições extras
+    expect(rpcs(USERS.owner, 'touch_session')).toHaveLength(5);
+    expect(a.disconnects).toEqual([]);
+  });
+
+  it('indisponibilidade persistente: encerra (4408) só ao passar da tolerância, antes de a sessão vencer no servidor', async () => {
+    const a = await joined(USERS.owner);
+    server.rpcOutage.set('touch_session', 'erro de rede qualquer');
+    await vi.advanceTimersByTimeAsync(74_000);
+    expect(a.disconnects).toEqual([]);
+    expect(rpcs(USERS.owner, 'touch_session').length).toBeGreaterThanOrEqual(4); // 30, 35, 45, 60/65 s
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(a.disconnects).toEqual([DISCONNECT.heartbeat]);
+    const attempts = rpcs(USERS.owner, 'touch_session').length;
+    expect(attempts).toBeLessThanOrEqual(7); // repetição limitada, sem rajada
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(rpcs(USERS.owner, 'touch_session')).toHaveLength(attempts); // nada depois de encerrar
+  });
+
+  it('sessão revogada durante as repetições: encerra na hora com 4403, sem esperar a tolerância', async () => {
     const a = await joined(USERS.owner);
     server.rpcFaults.set('touch_session', 'erro de rede qualquer');
     await vi.advanceTimersByTimeAsync(30_000);
-    await vi.advanceTimersByTimeAsync(30_000); // sucesso
+    server.rpcFaults.set('touch_session', 'session-invalid');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(a.disconnects).toEqual([DISCONNECT.session]);
+  });
+
+  it('close() com repetição de batimento agendada: nenhum batimento depois', async () => {
+    const a = await joined(USERS.owner);
     server.rpcFaults.set('touch_session', 'x');
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(a.disconnects).toEqual([]);
-    server.rpcFaults.set('touch_session', 'x');
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(a.disconnects).toEqual([DISCONNECT.heartbeat]);
+    const before = rpcs(USERS.owner, 'touch_session').length;
+    a.s.close();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(rpcs(USERS.owner, 'touch_session')).toHaveLength(before);
   });
 
   it('par que some sem bye (aba fechada): detectado pelo roster no batimento → peer-left', async () => {
@@ -348,13 +418,59 @@ describe('batimento e par que cai', () => {
     expect(a.s.currentPeer).toBeNull();
   });
 
-  it('canal fechado pelo servidor encerra (4500); erro transitório do canal só é registrado', async () => {
+  // C4: antes, CLOSED encerrava a chamada na hora (4500). Agora o canal é reaberto com a mesma sessão (não é uma nova
+  // entrada na sala), conferindo a sessão antes; só a recusa repetida encerra.
+  const channelOf = (c: Client) => [...server.topics.get(`oryn:s:${c.s.session}`)!][0]!;
+
+  it('erro transitório do canal só é registrado; canal fechado é reaberto e os sinais voltam a chegar', async () => {
+    const { a, b, epoch } = await pairForChannel();
+    channelOf(b).onStatus('CHANNEL_ERROR');
+    expect(b.disconnects).toEqual([]);
+    channelOf(b).onStatus('CLOSED');
+    await settle();
+    expect(server.topics.get(`oryn:s:${b.s.session}`)!.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle();
+    expect(server.topics.get(`oryn:s:${b.s.session}`)!.size).toBe(1);
+    expect(b.logs).toContain('Canal privado reaberto.');
+    expect(b.s.counters.channelReopens).toBe(1);
+    a.s.send({ type: 'signal', epoch, payload: { kind: 'offer', sdp } });
+    await settle();
+    expect(ofType(b, 'signal')).toHaveLength(1);
+    expect(b.disconnects).toEqual([]);
+  });
+
+  it('canal fechado e reabertura recusada repetidamente: encerra (4500) depois das tentativas', async () => {
     const a = await joined(USERS.owner);
-    const handlers = [...server.topics.get(`oryn:s:${a.s.session}`)!][0]!;
-    handlers.onStatus('CHANNEL_ERROR');
+    server.refuseChannels = true;
+    channelOf(a).onStatus('CLOSED');
+    await vi.advanceTimersByTimeAsync(2_000 + 4_000);
     expect(a.disconnects).toEqual([]);
-    handlers.onStatus('CLOSED');
+    await vi.advanceTimersByTimeAsync(8_000);
     expect(a.disconnects).toEqual([DISCONNECT.channel]);
+    expect(a.s.counters.channelReopens).toBe(3);
+    expect(server.subscribers()).toBe(0);
+  });
+
+  it('canal fechado com a sessão revogada: a reabertura confere a sessão e encerra com 4403, não 4500', async () => {
+    const a = await joined(USERS.owner);
+    const handlers = channelOf(a);
+    server.removeMember(USERS.owner);
+    handlers.onStatus('CLOSED');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(a.disconnects).toEqual([DISCONNECT.session]);
+  });
+
+  it('close() durante a reabertura: nenhum canal assinado depois, e eventos do canal antigo são ignorados', async () => {
+    const a = await joined(USERS.owner);
+    const handlers = channelOf(a);
+    handlers.onStatus('CLOSED');
+    a.s.close();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await settle();
+    expect(server.subscribers()).toBe(0);
+    handlers.onStatus('CLOSED');
+    expect(a.disconnects).toEqual([]);
   });
 });
 

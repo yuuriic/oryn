@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { SignalEnvelope, SignalRequest } from '../src/contracts.ts';
-import { SignalReceiver } from '../src/signal-receiver.ts';
+import { SignalReceiver, type GapInfo } from '../src/signal-receiver.ts';
 import { sendSignal, type TransportResponse } from '../src/signal-sender.ts';
 
 const SELF = randomUUID();
@@ -73,6 +73,31 @@ describe('recepção', () => {
     r.tick();
     expect(gaps).toEqual([[PEER, 2]]);
     expect(delivered).toEqual([1, 3, 4]);
+  });
+
+  it('lacuna informa se a sequência foi retomada depois de esquecer o remetente e os tipos das adiantadas', () => {
+    const now = { t: 1_000_500 };
+    const gaps: [string, number, GapInfo][] = [];
+    const r = new SignalReceiver({ selfSession: SELF, now: () => now.t, onDeliver: () => undefined, onGap: (f, s, info) => gaps.push([f, s, info]) });
+    // Remetente novo cujo 1º sinal (a offer) se perdeu: é perda de verdade.
+    r.receive(env(3, { kind: 'end-of-candidates', payload: {} }));
+    r.receive(env(2));
+    now.t += 2_000;
+    r.tick();
+    expect(gaps).toEqual([[PEER, 1, { resumed: false, bufferedKinds: ['candidate', 'end-of-candidates'] }]]);
+    // Estado esquecido (par que saiu da malha e voltou): a sequência do servidor continua de onde estava.
+    r.forgetPeer(PEER);
+    r.receive(env(20));
+    now.t += 2_000;
+    r.tick();
+    expect(gaps.at(-1)).toEqual([PEER, 1, { resumed: true, bufferedKinds: ['candidate'] }]);
+    // Depois de uma entrega, uma nova lacuna volta a ser perda.
+    r.receive(env(22));
+    now.t += 2_000;
+    r.tick();
+    expect(gaps.at(-1)).toEqual([PEER, 21, { resumed: false, bufferedKinds: ['candidate'] }]);
+    // Esquecer quem nunca enviou nada não marca retomada.
+    r.forgetPeer('00000000-0000-4000-8000-00000000beef');
   });
 
   it('epoch antigo é consumido mas não entregue; epoch novo passa a valer', () => {

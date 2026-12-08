@@ -20,7 +20,7 @@
 
 import { isUuid, parseSignalRequest, type SignalEnvelope, type SignalRequest } from '../../supabase/functions/_shared/signal-contract.ts';
 import { parseControlEvent, parseRosterEntry, type ControlEvent, type RosterEntry } from '../contracts.ts';
-import { SignalReceiver } from '../signal-receiver.ts';
+import { SignalReceiver, type GapInfo } from '../signal-receiver.ts';
 import { sendSignal, type SendOptions, type TransportResponse } from '../signal-sender.ts';
 import type { SignalingLike } from './call.ts';
 import type { IceServerConfig } from './ice.ts';
@@ -168,6 +168,17 @@ export interface SupabaseSignalingOptions {
   now?: () => number;
   randomUUID?: () => string;
   heartbeatMs?: number;
+  /** Espera antes da 1ª repetição de um batimento que falhou; dobra a cada falha seguida, até `heartbeatMs`. */
+  heartbeatRetryMs?: number;
+  /**
+   * Tempo sem batimento aceito a partir do qual falhas seguidas encerram a chamada (4408). Abaixo dos 90 s em que o
+   * servidor dá a sessão como vencida: até lá, uma falha passageira é repetida sem derrubar a chamada.
+   */
+  heartbeatGraceMs?: number;
+  /** Tentativas de reabrir o canal privado fechado pelo servidor (CLOSED) antes de encerrar (4500). */
+  channelReopenMax?: number;
+  /** Espera antes da 1ª reabertura do canal; dobra a cada tentativa. */
+  channelReopenMs?: number;
   tickMs?: number;
   ackMs?: number;
   /** Espera depois da entrega antes de confirmar (a Edge Function grava `published` DEPOIS do Broadcast). */
@@ -197,13 +208,19 @@ interface Outgoing {
   peer: string;
   /** restart-request: vale mesmo depois de `peer` deixar de ser o par atual (é justamente para o suspeito). */
   control?: boolean;
+  /** Quando entrou na fila (métrica de espera; nunca registrado com o conteúdo). */
+  queuedAt: number;
 }
 
 /** Recuperações por par na janela: limita a renegociação quando os dois estão vivos e não há caminho entre eles. */
 const MAX_RECOVERIES = 2;
 const RECOVERY_WINDOW_MS = 60_000;
 
-export type PeerLossReason = 'ice-failed' | 'negotiation-timeout';
+/** `signal-gap`: um sinal do par se perdeu durante a negociação (lacuna de seq que não se fechou). */
+export type PeerLossReason = 'ice-failed' | 'negotiation-timeout' | 'signal-gap';
+
+/** Espera na fila a partir da qual o envio é registrado no log técnico (limite de taxa ou retentativas). */
+const QUEUE_WAIT_LOG_MS = 1_000;
 
 /** Lote de confirmação: `ids` fixos; `confirmed` = soma do que o banco contou para estes ids. */
 interface AckBatch {
@@ -234,6 +251,14 @@ export class SupabaseSignaling implements SignalingLike {
   private queue: Outgoing[] = [];
   private pumping = false;
   private heartbeatFailures = 0;
+  /** Último batimento aceito (a entrada na sala conta como um). */
+  private lastBeatOk = 0;
+  /** Batimento em curso: chamadas simultâneas (intervalo, repetição, verificação pontual) compartilham a mesma. */
+  private beating: Promise<void> | null = null;
+  private beatRetry: ReturnType<typeof setTimeout> | null = null;
+  /** Geração do canal privado: eventos de um canal já substituído são ignorados. */
+  private channelGen = 0;
+  private reopening = false;
   private discovery: Promise<void> = Promise.resolve();
   /**
    * Eventos recebidos antes de a descoberta inicial emitir `session`: guardados e reaplicados depois, para o
@@ -268,7 +293,32 @@ export class SupabaseSignaling implements SignalingLike {
   private readonly ackBatches: AckBatch[] = [];
   private readonly ackBatched = new Set<string>();
   /** Contadores para diagnóstico e testes (sem dados sensíveis). `acked` = confirmações que o BANCO contou. */
-  readonly counters = { sent: 0, sendFailed: 0, delivered: 0, duplicates: 0, ignored: 0, acked: 0, ackRetries: 0, ackGivenUp: 0, dropped: 0 };
+  readonly counters = {
+    sent: 0,
+    sendFailed: 0,
+    delivered: 0,
+    duplicates: 0,
+    ignored: 0,
+    acked: 0,
+    ackRetries: 0,
+    ackGivenUp: 0,
+    dropped: 0,
+    /** Respostas 429 da função `signal` (limite do servidor), contando cada tentativa. */
+    rateLimited: 0,
+    /** Esperas impostas pelo limite de taxa local. */
+    rateWaits: 0,
+    /** Tempo na fila de envio, do enfileiramento ao início do envio: maior e soma (ms). */
+    queueWaitMaxMs: 0,
+    queueWaitTotalMs: 0,
+    /** Lacunas de seq que não se fecharam no prazo. */
+    gaps: 0,
+    /** Recuperações gastas (pedido próprio ou do par) e recusadas por orçamento esgotado. */
+    recoveries: 0,
+    recoveryExhausted: 0,
+    /** Batimentos recusados por falha não definitiva, e reaberturas do canal privado tentadas. */
+    heartbeatFailed: 0,
+    channelReopens: 0,
+  };
 
   constructor(options: SupabaseSignalingOptions) {
     this.o = {
@@ -277,6 +327,10 @@ export class SupabaseSignaling implements SignalingLike {
       now: Date.now,
       randomUUID: () => crypto.randomUUID(),
       heartbeatMs: 30_000,
+      heartbeatRetryMs: 5_000,
+      heartbeatGraceMs: 75_000,
+      channelReopenMax: 3,
+      channelReopenMs: 2_000,
       tracker: { opened: () => undefined, beat: () => undefined, closing: () => undefined, left: () => undefined },
       tickMs: 500,
       ackMs: 1_000,
@@ -330,20 +384,18 @@ export class SupabaseSignaling implements SignalingLike {
       throw new Error(JOIN_ERRORS[code] ?? `Entrada na sala recusada (${code}).`);
     }
     this.sessionId = sid;
+    this.lastBeatOk = this.o.now(); // join_room renova a sessão como um batimento
     this.o.tracker.opened(sid);
     this.receiver = new SignalReceiver({
       selfSession: sid,
       now: this.o.now,
       onDeliver: (env) => this.onDeliver(env),
-      onGap: (from, seq) => this.o.log(`Lacuna na sinalização de ${from.slice(0, 8)}… (seq ${seq}); seguindo.`),
+      onGap: (from, seq, info) => this.onSignalGap(from, seq, info),
     });
     if (this.isClosed()) return void this.leave();
 
     try {
-      this.channel = await this.o.backend.openChannel(`oryn:s:${sid}`, {
-        onBroadcast: (event, payload) => this.onBroadcast(event, payload),
-        onStatus: (status) => this.onChannelStatus(status),
-      });
+      this.channel = await this.openSessionChannel(sid);
     } catch (error) {
       void this.leave();
       this.state = 'closed';
@@ -408,9 +460,28 @@ export class SupabaseSignaling implements SignalingLike {
     const now = this.o.now();
     const entry = this.recoveries.get(peer);
     const count = entry && now - entry.last <= RECOVERY_WINDOW_MS ? entry.count : 0;
-    if (count >= MAX_RECOVERIES) return false;
+    if (count >= MAX_RECOVERIES) {
+      this.counters.recoveryExhausted += 1;
+      return false;
+    }
     this.recoveries.set(peer, { count: count + 1, last: now });
+    this.counters.recoveries += 1;
     return true;
+  }
+
+  /** Quanto falta (ms) para a janela de recuperações do par se renovar; 0 = já renovada. */
+  protected recoveryRenewsIn(peer: string): number {
+    const entry = this.recoveries.get(peer);
+    return entry ? Math.max(0, entry.last + RECOVERY_WINDOW_MS + 1 - this.o.now()) : 0;
+  }
+
+  /**
+   * Lacuna na sequência de um remetente que não se fechou no prazo. Aqui (1:1) só é registrada; a malha decide se
+   * o par precisa ser recuperado (MeshSignaling).
+   */
+  protected onSignalGap(from: string, seq: number, info: GapInfo): void {
+    this.counters.gaps += 1;
+    this.o.log(`Lacuna na sinalização de ${from.slice(0, 8)}… (seq ${seq}${info.resumed ? ', sequência retomada' : ''}); seguindo.`);
   }
 
   protected dropQueued(peer: string): void {
@@ -424,7 +495,7 @@ export class SupabaseSignaling implements SignalingLike {
     const sid = this.sessionId;
     if (!sid) return;
     const request: SignalRequest = { session_id: sid, to_session_id: peer, client_msg_id: this.o.randomUUID(), pair_epoch: pairEpoch(sid, peer), kind: 'restart-request', payload: { reason } };
-    this.queue.push({ request, peer, control: true });
+    this.queue.push({ request, peer, control: true, queuedAt: this.o.now() });
     void this.pump();
   }
 
@@ -470,6 +541,9 @@ export class SupabaseSignaling implements SignalingLike {
     this.state = 'closed';
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    if (this.beatRetry !== null) clearTimeout(this.beatRetry);
+    this.beatRetry = null;
+    this.channelGen += 1; // eventos do canal que está sendo removido não contam mais
     for (const w of this.waits) {
       clearTimeout(w.timer);
       w.resolve();
@@ -643,7 +717,7 @@ export class SupabaseSignaling implements SignalingLike {
       this.o.log(`Sinal "${request.kind}" fora do contrato; não enviado.`);
       return false;
     }
-    this.queue.push({ request, peer });
+    this.queue.push({ request, peer, queuedAt: this.o.now() });
     void this.pump();
     return true;
   }
@@ -659,6 +733,7 @@ export class SupabaseSignaling implements SignalingLike {
       while (!this.isClosed() && this.queue.length > 0) {
         const wait = this.rate.take();
         if (wait > 0) {
+          this.counters.rateWaits += 1;
           await this.sleep(wait);
           continue;
         }
@@ -667,7 +742,19 @@ export class SupabaseSignaling implements SignalingLike {
           this.counters.dropped += 1;
           continue;
         }
-        const result = await sendSignal(item.request, (r) => this.o.backend.invokeSignal(r), { ...this.o.sendOptions, sleep: this.sleep });
+        const waited = Math.max(0, this.o.now() - item.queuedAt);
+        this.counters.queueWaitTotalMs += waited;
+        this.counters.queueWaitMaxMs = Math.max(this.counters.queueWaitMaxMs, waited);
+        if (waited >= QUEUE_WAIT_LOG_MS) this.o.log(`Sinal "${item.request.kind}" esperou ${waited} ms na fila de envio.`);
+        const transport = async (r: SignalRequest): Promise<TransportResponse> => {
+          const res = await this.o.backend.invokeSignal(r);
+          if (res.status === 429) {
+            this.counters.rateLimited += 1;
+            this.o.log('Função "signal" recusou por limite de taxa (429); o envio será repetido.');
+          }
+          return res;
+        };
+        const result = await sendSignal(item.request, transport, { ...this.o.sendOptions, sleep: this.sleep });
         if (this.isClosed()) return;
         if (result.state === 'published') {
           this.counters.sent += 1;
@@ -687,21 +774,62 @@ export class SupabaseSignaling implements SignalingLike {
 
   // ---- manutenção ----
 
-  protected async heartbeat(): Promise<void> {
+  /**
+   * touch_session. Chamadas simultâneas (intervalo, repetição, verificação pontual depois de uma perda de par)
+   * compartilham o mesmo pedido.
+   *
+   * Falhas: `session-invalid` encerra na hora (4403): a sessão deixou de valer. Qualquer outra falha é tratada como
+   * passageira: o batimento é repetido logo (`heartbeatRetryMs`, dobrando, no máximo `heartbeatMs`), e a chamada só
+   * é encerrada (4408) quando as falhas seguidas passam de `heartbeatGraceMs` sem nenhum batimento aceito, antes de o
+   * servidor dar a sessão como vencida (90 s). Assim, uma oscilação curta de rede não derruba uma chamada saudável,
+   * e uma sessão que o servidor já não reconhece continua sendo encerrada.
+   */
+  protected heartbeat(): Promise<void> {
+    if (this.beating) return this.beating;
+    const run = this.beatOnce().finally(() => {
+      if (this.beating === run) this.beating = null;
+    });
+    this.beating = run;
+    return run;
+  }
+
+  private async beatOnce(): Promise<void> {
     if (this.isClosed() || !this.sessionId) return;
-    const res = await this.o.backend.rpc<null>('touch_session', { p_session_id: this.sessionId });
+    const sid = this.sessionId;
+    const res: RpcResult<null> = await this.o.backend.rpc<null>('touch_session', { p_session_id: sid }).catch(() => ({ data: null, error: 'erro' }));
     if (this.isClosed()) return;
     if (res.error) {
       const code = shortCode(res.error);
       if (code === 'session-invalid') return this.fatal(DISCONNECT.session);
       this.heartbeatFailures += 1;
-      this.o.log(`Batimento falhou (${code}).`);
-      if (this.heartbeatFailures >= 2) this.fatal(DISCONNECT.heartbeat);
+      this.counters.heartbeatFailed += 1;
+      const silentFor = this.o.now() - this.lastBeatOk;
+      if (this.heartbeatFailures >= 2 && silentFor >= this.o.heartbeatGraceMs) {
+        this.o.log(`Batimento falhou (${code}); ${this.heartbeatFailures} falhas seguidas, ${Math.round(silentFor / 1000)} s sem batimento aceito.`);
+        return this.fatal(DISCONNECT.heartbeat);
+      }
+      const backoff = Math.min(this.o.heartbeatRetryMs * 2 ** (this.heartbeatFailures - 1), this.o.heartbeatMs);
+      // A última repetição cai no fim da tolerância: é ela que decide, sem esperar o próximo intervalo.
+      const delay = Math.max(1, Math.min(backoff, this.lastBeatOk + this.o.heartbeatGraceMs - this.o.now()));
+      this.o.log(`Batimento falhou (${code}); nova tentativa em ${Math.ceil(delay / 1000)} s.`);
+      this.scheduleBeatRetry(delay);
       return;
     }
+    if (this.heartbeatFailures > 0) this.o.log(`Batimento restabelecido depois de ${this.heartbeatFailures} falha(s).`);
     this.heartbeatFailures = 0;
-    this.o.tracker.beat(this.sessionId);
+    this.lastBeatOk = this.o.now();
+    if (this.beatRetry !== null) clearTimeout(this.beatRetry);
+    this.beatRetry = null;
+    this.o.tracker.beat(sid);
     await this.afterBeat();
+  }
+
+  private scheduleBeatRetry(delay: number): void {
+    if (this.beatRetry !== null) clearTimeout(this.beatRetry);
+    this.beatRetry = setTimeout(() => {
+      this.beatRetry = null;
+      void this.heartbeat();
+    }, delay);
   }
 
   protected async afterBeat(): Promise<void> {
@@ -786,10 +914,61 @@ export class SupabaseSignaling implements SignalingLike {
     for (const id of batch.ids) this.ackBatched.delete(id);
   }
 
+  /** Assina o tópico privado da sessão. Eventos de um canal substituído (geração anterior) são ignorados. */
+  private openSessionChannel(sid: string): Promise<ChannelHandle> {
+    const gen = ++this.channelGen;
+    return this.o.backend.openChannel(`oryn:s:${sid}`, {
+      onBroadcast: (event, payload) => {
+        if (gen === this.channelGen) this.onBroadcast(event, payload);
+      },
+      onStatus: (status) => {
+        if (gen === this.channelGen) this.onChannelStatus(status);
+      },
+    });
+  }
+
   private onChannelStatus(status: 'CHANNEL_ERROR' | 'TIMED_OUT' | 'CLOSED'): void {
     if (this.isClosed()) return;
-    if (status === 'CLOSED') return this.fatal(DISCONNECT.channel);
+    if (status === 'CLOSED') return void this.reopenChannel();
     this.o.log(`Canal privado: ${status}; o cliente Realtime tenta reconectar.`);
+  }
+
+  /**
+   * O servidor fechou o canal privado. Pode ser passageiro (queda do Realtime) ou definitivo (sessão revogada). Antes
+   * de cada nova assinatura, o batimento confere a sessão: revogada encerra com 4403, como sempre. Falhas seguidas,
+   * até `channelReopenMax`, encerram com 4500. Sinais publicados enquanto o canal estava fechado se perdem: a lacuna
+   * de seq resultante é tratada pela recuperação dos pares (onSignalGap), e a descoberta reconcilia hello/bye.
+   */
+  private async reopenChannel(): Promise<void> {
+    if (this.reopening || this.isClosed() || !this.sessionId) return;
+    this.reopening = true;
+    const old = this.channel;
+    this.channel = null;
+    this.channelGen += 1;
+    void old?.close().catch(() => undefined);
+    try {
+      for (let attempt = 1; attempt <= this.o.channelReopenMax; attempt++) {
+        this.counters.channelReopens += 1;
+        this.o.log(`Canal privado fechado pelo servidor; reabrindo (tentativa ${attempt} de ${this.o.channelReopenMax}).`);
+        await this.sleep(this.o.channelReopenMs * 2 ** (attempt - 1));
+        if (this.isClosed()) return;
+        await this.heartbeat(); // sessão revogada: 4403 aqui
+        if (this.isClosed() || !this.sessionId) return;
+        try {
+          const channel = await this.openSessionChannel(this.sessionId);
+          if (this.isClosed()) return void channel.close().catch(() => undefined);
+          this.channel = channel;
+          this.o.log('Canal privado reaberto.');
+          this.discover(false);
+          return;
+        } catch (error) {
+          this.o.log(`Reabertura do canal privado falhou (${shortCode(error instanceof Error ? error.message : '')}).`);
+        }
+      }
+      this.fatal(DISCONNECT.channel);
+    } finally {
+      this.reopening = false;
+    }
   }
 
   /**

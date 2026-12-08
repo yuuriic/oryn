@@ -36,6 +36,8 @@ export interface MeshRoom {
   sendTo(session: string, epoch: number, payload: SignalPayload): boolean;
   peerLost(session: string, epoch: number, reason: PeerLossReason): boolean;
   abandon(session: string): void;
+  /** O par conectou (zera as retomadas automáticas dele). */
+  peerConnected?(session: string): void;
 }
 
 export interface MeshCallDeps {
@@ -52,7 +54,37 @@ export interface MeshCallDeps {
   iceMode?: IceMode;
   statsIntervalMs?: number;
   negotiationTimeoutMs?: number;
+  /** Relógio das métricas de negociação e recuperação. */
+  now?: () => number;
 }
+
+/**
+ * Métricas técnicas da chamada, sem dados de rede: duração das negociações (da criação do par à conexão) e recuperações
+ * (do par dado como inalcançável até conectar de novo, ou até ser abandonado).
+ */
+export interface MeshCallMetrics {
+  negotiations: number;
+  negotiationMsMax: number;
+  negotiationMsTotal: number;
+  /** Episódios de perda de um par (do primeiro sinal de perda até reconectar ou o par sair). */
+  recoveriesStarted: number;
+  /** Episódios que terminaram com o par conectado de novo (por recuperação ou retomada automática). */
+  recoveriesSucceeded: number;
+  /** Abandonos (tentativas esgotadas): o episódio segue aberto até a retomada reconectar ou o par sair. */
+  recoveriesFailed: number;
+  recoveryMsMax: number;
+  /** Lacunas que acionaram recuperação (o par não conectou na carência). */
+  gapRecoveries: number;
+  /** Lacunas durante a negociação em que o par conectou na carência, sem refazer nada. */
+  gapsResolved: number;
+  gapsWhileConnected: number;
+}
+
+/**
+ * Carência depois de uma lacuna durante a negociação: um candidato perdido costuma não impedir a conexão. Só se o par
+ * não conectar nesse prazo a recuperação é pedida, bem antes do prazo de negociação (20 s).
+ */
+export const GAP_GRACE_MS = 4_000;
 
 export interface MeshCallCallbacks {
   onPhase(phase: CallPhase, error?: string): void;
@@ -149,6 +181,10 @@ interface Entry {
   stats: CallStats | null;
   /** Último caminho de mídia registrado deste par (para registrar só as mudanças). */
   path: string | null;
+  /** Quando o par (esta tentativa) foi criado. */
+  startedAt: number;
+  /** Carência em curso depois de uma lacuna (uma por par). */
+  gapTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export class MeshCall {
@@ -164,6 +200,20 @@ export class MeshCall {
   private others: MeshParticipant[] = [];
   /** Estado de quem não tem conexão agora: em recuperação ou com falha. */
   private readonly lost = new Map<string, ParticipantState>();
+  /** Recuperações em curso: desde quando o par está sem conexão. */
+  private readonly recovering = new Map<string, number>();
+  readonly metrics: MeshCallMetrics = {
+    negotiations: 0,
+    negotiationMsMax: 0,
+    negotiationMsTotal: 0,
+    recoveriesStarted: 0,
+    recoveriesSucceeded: 0,
+    recoveriesFailed: 0,
+    recoveryMsMax: 0,
+    gapRecoveries: 0,
+    gapsResolved: 0,
+    gapsWhileConnected: 0,
+  };
   private readonly deps: MeshCallDeps;
   private readonly cb: MeshCallCallbacks;
 
@@ -212,6 +262,7 @@ export class MeshCall {
         onSignal: (session, epoch, payload) => this.entries.get(session)?.link.deliver({ type: 'signal', epoch, payload }),
         onParticipants: (others, standby) => this.onParticipants(others, standby),
         onSound: (payload) => this.cb.onSound?.(payload),
+        onSignalGap: (session, epoch) => this.onSignalGap(session, epoch),
       },
       // 4403: a sessão deixou de valer, o que inclui remoção e encerramento da sala. O código fica no registro, sem rótulo de erro.
       (code) => this.fail(`Conexão com a sinalização perdida (código ${code}).`, code === 4403 ? 'Desconexão' : 'Erro'),
@@ -254,7 +305,10 @@ export class MeshCall {
     this.others = others;
     this.standby = standby;
     for (const session of [...this.lost.keys()]) {
-      if (!others.some((o) => o.session === session)) this.lost.delete(session);
+      if (!others.some((o) => o.session === session)) {
+        this.lost.delete(session);
+        this.recovering.delete(session);
+      }
     }
     this.emitParticipants();
   }
@@ -270,7 +324,7 @@ export class MeshCall {
       this.deps.iceServers,
       this.deps.ice,
     );
-    const entry: Entry = { peer, link, state: 'connecting', disposed: false, pc: null, stats: null, path: null, call: undefined as unknown as PeerCall };
+    const entry: Entry = { peer, link, state: 'connecting', disposed: false, pc: null, stats: null, path: null, startedAt: this.now(), gapTimer: null, call: undefined as unknown as PeerCall };
     const call = new PeerCall(
       {
         sharedMic: this.stream,
@@ -327,9 +381,14 @@ export class MeshCall {
     this.disposeEntry(session);
     if (reason === 'unreachable') {
       this.lost.set(session, 'reconnecting');
+      if (!this.recovering.has(session)) {
+        this.recovering.set(session, this.now());
+        this.metrics.recoveriesStarted += 1;
+      }
       if (entry) this.cb.onPeerProblem?.(entry.peer.displayName, 'reconnecting');
     } else {
       this.lost.delete(session);
+      this.recovering.delete(session);
     }
     this.emitParticipants();
     this.refreshPhase();
@@ -338,12 +397,21 @@ export class MeshCall {
   private onPairPhase(entry: Entry, phase: CallPhase, error?: string): void {
     if (entry.disposed || this.disposed) return;
     if (phase === 'connected') {
+      if (entry.state !== 'connected') this.noteConnected(entry);
       entry.state = 'connected';
       this.lost.delete(entry.peer.session);
     } else if (phase === 'failed') {
       // Só este par: o motor já liberou a conexão dele, e a chamada com os demais continua.
       const session = entry.peer.session;
       this.cb.onLog(`[${entry.peer.displayName}] Conexão encerrada: ${error ?? 'falha'}.`);
+      // O episódio continua aberto: se a retomada automática reconectar o par, a duração conta desde a primeira perda.
+      const since = this.recovering.get(session) ?? this.now();
+      if (!this.recovering.has(session)) {
+        this.recovering.set(session, since);
+        this.metrics.recoveriesStarted += 1;
+      }
+      this.metrics.recoveriesFailed += 1;
+      this.cb.onLog(`[${entry.peer.displayName}] Par abandonado ${this.now() - since} ms depois da perda; a retomada automática decide se tenta de novo.`);
       this.disposeEntry(session);
       this.room?.abandon(session);
       this.lost.set(session, 'failed');
@@ -353,10 +421,65 @@ export class MeshCall {
     this.refreshPhase();
   }
 
+  private noteConnected(entry: Entry): void {
+    const session = entry.peer.session;
+    const took = this.now() - entry.startedAt;
+    this.metrics.negotiations += 1;
+    this.metrics.negotiationMsTotal += took;
+    this.metrics.negotiationMsMax = Math.max(this.metrics.negotiationMsMax, took);
+    this.cb.onLog(`[${entry.peer.displayName}] Negociação concluída em ${took} ms.`);
+    const since = this.recovering.get(session);
+    if (since !== undefined) {
+      this.recovering.delete(session);
+      const recovery = this.now() - since;
+      this.metrics.recoveriesSucceeded += 1;
+      this.metrics.recoveryMsMax = Math.max(this.metrics.recoveryMsMax, recovery);
+      this.cb.onLog(`[${entry.peer.displayName}] Recuperação concluída em ${recovery} ms.`);
+    }
+    this.room?.peerConnected?.(session);
+  }
+
+  /**
+   * Um sinal deste par se perdeu. Par já conectado: a conexão não depende mais da sinalização, e nada é refeito. Par
+   * ainda negociando: espera `GAP_GRACE_MS`; se conectar, nada é refeito (um candidato perdido raramente impede a
+   * conexão). Se não, a negociação não fecha sem o sinal perdido (offer, answer): em vez de esperar o prazo dela, pede a
+   * recuperação de sempre, com o mesmo orçamento. Sem orçamento, o prazo de negociação continua valendo. Uma carência
+   * por par: avisos repetidos durante ela não acumulam.
+   */
+  private onSignalGap(session: string, epoch: number): void {
+    if (this.disposed) return;
+    const entry = this.entries.get(session);
+    if (!entry || entry.disposed) return;
+    if (entry.state === 'connected') {
+      this.metrics.gapsWhileConnected += 1;
+      this.cb.onLog(`[${entry.peer.displayName}] Sinal perdido com o par já conectado; nada a refazer.`);
+      return;
+    }
+    if (entry.gapTimer !== null) return;
+    this.cb.onLog(`[${entry.peer.displayName}] Sinal perdido durante a negociação; aguardando ${GAP_GRACE_MS / 1000} s antes de pedir reconexão.`);
+    entry.gapTimer = setTimeout(() => {
+      entry.gapTimer = null;
+      if (entry.disposed || this.disposed || this.entries.get(session) !== entry) return;
+      if (entry.state === 'connected') {
+        this.metrics.gapsResolved += 1;
+        return;
+      }
+      this.metrics.gapRecoveries += 1;
+      this.cb.onLog(`[${entry.peer.displayName}] Negociação sem conexão depois do sinal perdido; pedindo reconexão.`);
+      if (!this.room?.peerLost(session, epoch, 'signal-gap')) this.cb.onLog(`[${entry.peer.displayName}] Reconexão não iniciada; o prazo de negociação segue valendo.`);
+    }, GAP_GRACE_MS);
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
   private disposeEntry(session: string): void {
     const entry = this.entries.get(session);
     if (!entry) return;
     entry.disposed = true;
+    if (entry.gapTimer !== null) clearTimeout(entry.gapTimer);
+    entry.gapTimer = null;
     this.entries.delete(session);
     entry.call.end();
     entry.link.close();
@@ -429,6 +552,7 @@ export class MeshCall {
     this.disposed = true;
     for (const session of [...this.entries.keys()]) this.disposeEntry(session);
     this.lost.clear();
+    this.recovering.clear();
     this.others = [];
     this.cb.onParticipants([], false);
     this.room?.close();

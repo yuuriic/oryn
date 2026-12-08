@@ -19,6 +19,7 @@
 import type { ControlEvent, VoiceParticipant } from '../contracts.ts';
 import { parseVoiceParticipant } from '../contracts.ts';
 import type { SignalEnvelope } from '../../supabase/functions/_shared/signal-contract.ts';
+import type { GapInfo } from '../signal-receiver.ts';
 import type { Role, SignalPayload } from './protocol.ts';
 import { SupabaseSignaling, fromEnvelope, isInitiator, pairEpoch, shortCode, type PeerLossReason, type SupabaseSignalingOptions } from './supabase-signaling.ts';
 
@@ -30,6 +31,23 @@ export const MAX_MESH_PEERS = 4;
  */
 const MESH_MAX_QUEUE = 192;
 const MAX_PARKED_PER_SESSION = 32;
+
+/**
+ * Retomada automática de um par abandonado (tentativas de recuperação esgotadas, os dois ainda na sala). Sem ela, o par
+ * ficava sem conexão até um dos dois sair e entrar de novo.
+ * - Espera: 15 s, 30 s, 60 s, 120 s, e nunca antes de a janela de recuperações daquele par se renovar (60 s), para a
+ *   retomada ter o orçamento inteiro de novo.
+ * - Só o iniciador determinístico retoma (refaz a offer). O outro lado só pede, `RETAKE_FOLLOWER_EXTRA_MS` depois, e só
+ *   se o par continuar abandonado: assim os dois nunca reconstroem juntos.
+ * - No máximo `MAX_RETAKES` retomadas por par; a contagem só volta a zero quando o par conecta. Esgotadas, o par fica
+ *   como falho até dar sinal de vida (como antes).
+ */
+export const RETAKE_BASE_MS = 15_000;
+export const RETAKE_MAX_MS = 120_000;
+export const RETAKE_FOLLOWER_EXTRA_MS = 10_000;
+export const MAX_RETAKES = 4;
+/** Uma lacuna por par nesta janela aciona recuperação; as seguintes, só registro. */
+export const GAP_RECOVERY_DEDUP_MS = 10_000;
 
 export interface MeshParticipant {
   session: string;
@@ -47,6 +65,11 @@ export interface MeshEvents {
   onParticipants(others: MeshParticipant[], standby: boolean): void;
   /** Evento do soundboard no tópico privado desta sessão. Não passa pela fila de sinalização. */
   onSound?(payload: unknown): void;
+  /**
+   * Um sinal de um par atual se perdeu (lacuna de seq que não se fechou). Quem sabe se o par está saudável é a
+   * chamada: ela decide se pede recuperação (peerLost com `signal-gap`).
+   */
+  onSignalGap?(session: string, epoch: number): void;
 }
 
 export interface MeshSignalingOptions extends Omit<SupabaseSignalingOptions, 'handlers'> {
@@ -77,6 +100,13 @@ export class MeshSignaling extends SupabaseSignaling {
   private standby = false;
   private lastParticipants = '';
   private opened = false;
+  /** Pares cuja última perda esgotou as recuperações: o abandono que se segue agenda uma retomada. */
+  private readonly exhausted = new Set<string>();
+  /** Retomadas por par: quantas já houve desde a última conexão e a espera em curso. */
+  private readonly retakes = new Map<string, { count: number; timer: ReturnType<typeof setTimeout> | null }>();
+  /** Última lacuna de cada par que acionou recuperação (para não repetir). */
+  private readonly gapHandled = new Map<string, number>();
+  readonly meshCounters = { retakesScheduled: 0, retakes: 0, retakesGivenUp: 0, gapRecoveries: 0, gapsIgnored: 0 };
 
   constructor(options: MeshSignalingOptions) {
     const { events, onDisconnected, ...rest } = options;
@@ -111,6 +141,7 @@ export class MeshSignaling extends SupabaseSignaling {
   peerLost(session: string, epoch: number, reason: PeerLossReason): boolean {
     if (this.isClosed() || !this.sessionId || !this.peers.has(session) || epoch !== pairEpoch(this.sessionId, session)) return false;
     if (!this.spendRecovery(session)) {
+      this.exhausted.add(session);
       this.o.log(`Par inalcançável (${reason}): tentativas de recuperação esgotadas.`);
       return false;
     }
@@ -122,9 +153,108 @@ export class MeshSignaling extends SupabaseSignaling {
     return true;
   }
 
-  /** A negociação com um par falhou de vez: ele só volta com prova de vida. A chamada com os demais continua. */
+  /**
+   * A negociação com um par falhou de vez: ele volta com prova de vida ou, se a falha foi por tentativas esgotadas, pela
+   * retomada automática. A chamada com os demais continua.
+   */
   abandon(session: string): void {
     if (this.peers.has(session)) this.markSuspect(session);
+    if (this.exhausted.delete(session) && this.suspects.has(session)) this.scheduleRetake(session);
+  }
+
+  /** O par conectou: o orçamento de retomadas dele volta ao início. */
+  peerConnected(session: string): void {
+    this.exhausted.delete(session);
+    const r = this.retakes.get(session);
+    if (r?.timer) clearTimeout(r.timer);
+    this.retakes.delete(session);
+  }
+
+  override close(): void {
+    for (const r of this.retakes.values()) if (r.timer) clearTimeout(r.timer);
+    this.retakes.clear();
+    this.exhausted.clear();
+    this.gapHandled.clear();
+    super.close();
+  }
+
+  private scheduleRetake(session: string): void {
+    const sid = this.sessionId;
+    if (this.isClosed() || !sid) return;
+    const r = this.retakes.get(session) ?? { count: 0, timer: null };
+    this.retakes.set(session, r);
+    if (r.timer) return; // já agendada
+    if (r.count >= MAX_RETAKES) {
+      this.meshCounters.retakesGivenUp += 1;
+      this.o.log(`Par sem conexão: ${MAX_RETAKES} retomadas automáticas sem sucesso; aguardando sinal de vida do par.`);
+      return;
+    }
+    const backoff = Math.min(RETAKE_BASE_MS * 2 ** r.count, RETAKE_MAX_MS);
+    const leader = isInitiator(sid, session);
+    const delay = Math.max(backoff, this.recoveryRenewsIn(session)) + (leader ? 0 : RETAKE_FOLLOWER_EXTRA_MS);
+    this.meshCounters.retakesScheduled += 1;
+    this.o.log(`Par sem conexão: retomada automática ${r.count + 1} de ${MAX_RETAKES} em ${Math.round(delay / 1000)} s${leader ? '' : ' (pedido ao iniciador)'}.`);
+    r.timer = setTimeout(() => this.retake(session), delay);
+  }
+
+  /**
+   * Retoma um par abandonado, se ele continuar abandonado (nem voltou sozinho, nem saiu da sala). O iniciador pede que o
+   * outro lado refaça a parte dele (restart-request `ice-failed`, aceito também por clientes anteriores) e readota o par
+   * pela descoberta, que só o aceita se ainda estiver vivo no servidor. O outro lado só pede ao iniciador.
+   */
+  private retake(session: string): void {
+    const r = this.retakes.get(session);
+    const sid = this.sessionId;
+    if (!r || this.isClosed() || !sid) return;
+    r.timer = null;
+    if (!this.suspects.has(session) || this.peers.has(session)) return; // voltou por outro caminho, ou saiu
+    r.count += 1;
+    this.meshCounters.retakes += 1;
+    this.o.log(`Retomada automática do par ${session.slice(0, 8)}… (${r.count} de ${MAX_RETAKES}).`);
+    this.sendRestart(session, 'ice-failed');
+    if (!isInitiator(sid, session)) return;
+    this.suspects.delete(session);
+    this.discover(false);
+  }
+
+  protected override forgetSuspect(session: string): void {
+    this.dropRetake(session);
+    super.forgetSuspect(session);
+  }
+
+  private dropRetake(session: string): void {
+    const r = this.retakes.get(session);
+    if (r?.timer) clearTimeout(r.timer);
+    this.retakes.delete(session);
+    this.exhausted.delete(session);
+    this.gapHandled.delete(session);
+  }
+
+  /**
+   * Lacuna de seq de um par atual: um sinal dele se perdeu. Avisa a chamada, que decide se recupera (só se o par não
+   * conectar logo). Não conta como perda relevante:
+   * - sequência retomada (o estado do remetente tinha sido esquecido): pode ser só a sequência continuando;
+   * - adiantadas com offer, answer ou pedido de reconexão: uma negociação MAIS NOVA está chegando, e o que se perdeu
+   *   era da anterior; recuperar agora derrubaria a nova;
+   * - mais de um aviso do mesmo par em `GAP_RECOVERY_DEDUP_MS`.
+   */
+  protected override onSignalGap(from: string, seq: number, info: GapInfo): void {
+    super.onSignalGap(from, seq, info);
+    const sid = this.sessionId;
+    const newer = info.bufferedKinds.some((k) => k === 'offer' || k === 'answer' || k === 'restart-request');
+    if (info.resumed || newer || !sid || this.isClosed() || !this.peers.has(from)) {
+      this.meshCounters.gapsIgnored += 1;
+      return;
+    }
+    const now = this.o.now();
+    const last = this.gapHandled.get(from);
+    if (last !== undefined && now - last < GAP_RECOVERY_DEDUP_MS) {
+      this.meshCounters.gapsIgnored += 1;
+      return;
+    }
+    this.gapHandled.set(from, now);
+    this.meshCounters.gapRecoveries += 1;
+    this.events.onSignalGap?.(from, pairEpoch(sid, from));
   }
 
   private markSuspect(session: string): void {
@@ -229,6 +359,7 @@ export class MeshSignaling extends SupabaseSignaling {
 
   private dropMeshPeer(session: string, reason: string): void {
     if (!this.peers.delete(session)) return;
+    this.dropRetake(session);
     this.receiver?.forgetPeer(session);
     this.dropQueued(session);
     this.o.log(`Par saiu (${reason}).`);
