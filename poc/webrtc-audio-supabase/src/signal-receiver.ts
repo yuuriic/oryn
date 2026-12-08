@@ -11,12 +11,23 @@ import { parseEnvelope, type SignalEnvelope } from '../supabase/functions/_share
 
 export type ReceiveOutcome = 'delivered' | 'duplicate' | 'buffered' | 'stale-epoch' | 'too-old' | 'not-for-me' | 'invalid' | 'buffer-full';
 
+/** O que se sabe de uma lacuna, sem conteúdo dos sinais. */
+export interface GapInfo {
+  /**
+   * O estado deste remetente tinha sido esquecido (forgetPeer) e nada foi entregue desde então: a sequência do servidor
+   * continuou de onde estava, e a "lacuna" pode ser só isso, não uma perda.
+   */
+  resumed: boolean;
+  /** Tipos das mensagens adiantadas que serão entregues em seguida, em ordem de seq. */
+  bufferedKinds: SignalEnvelope['kind'][];
+}
+
 export interface ReceiverOptions {
   selfSession: string;
   now: () => number;
   onDeliver: (envelope: SignalEnvelope) => void;
-  /** Lacuna não preenchida a tempo: o app deve enviar restart-request ao remetente. */
-  onGap: (fromSession: string, missingSeq: number) => void;
+  /** Lacuna não preenchida a tempo: o app decide se recupera o par. Chamado ANTES de as adiantadas serem entregues. */
+  onGap: (fromSession: string, missingSeq: number, info: GapInfo) => void;
   maxAgeMs?: number;
   gapTimeoutMs?: number;
   maxBuffered?: number;
@@ -28,12 +39,18 @@ interface PeerState {
   buffer: Map<number, SignalEnvelope>;
   gapSince: number | null;
   epoch: number;
+  /** Estado recriado depois de forgetPeer, sem nada entregue desde então. */
+  resumed: boolean;
 }
+
+/** Remetentes esquecidos lembrados (só o id), para reconhecer a sequência retomada. */
+const MAX_FORGOTTEN = 64;
 
 export class SignalReceiver {
   private readonly peers = new Map<string, PeerState>();
   private readonly seen = new Set<string>();
   private readonly acks: string[] = [];
+  private readonly forgotten = new Set<string>();
   private readonly o: Required<ReceiverOptions>;
 
   constructor(options: ReceiverOptions) {
@@ -70,7 +87,8 @@ export class SignalReceiver {
   tick(): void {
     for (const [from, peer] of this.peers) {
       if (peer.gapSince === null || this.o.now() - peer.gapSince < this.o.gapTimeoutMs || peer.buffer.size === 0) continue;
-      this.o.onGap(from, peer.expected);
+      const bufferedKinds = [...peer.buffer.keys()].sort((x, y) => x - y).map((seq) => peer.buffer.get(seq)!.kind);
+      this.o.onGap(from, peer.expected, { resumed: peer.resumed, bufferedKinds });
       peer.expected = Math.min(...peer.buffer.keys());
       peer.gapSince = null;
       this.drain(peer);
@@ -79,7 +97,13 @@ export class SignalReceiver {
 
   /** Remetente saiu (bye) ou a sessão terminou: esquece o estado dele. */
   forgetPeer(fromSession: string): void {
-    this.peers.delete(fromSession);
+    if (!this.peers.delete(fromSession)) return;
+    this.forgotten.delete(fromSession);
+    this.forgotten.add(fromSession);
+    if (this.forgotten.size > MAX_FORGOTTEN) {
+      const oldest = this.forgotten.values().next().value;
+      if (oldest !== undefined) this.forgotten.delete(oldest);
+    }
   }
 
   /** Até 64 msg_ids entregues para confirmar (ack_signals). */
@@ -94,7 +118,7 @@ export class SignalReceiver {
   private peer(from: string): PeerState {
     let p = this.peers.get(from);
     if (!p) {
-      p = { expected: 1, buffer: new Map(), gapSince: null, epoch: 0 };
+      p = { expected: 1, buffer: new Map(), gapSince: null, epoch: 0, resumed: this.forgotten.has(from) };
       this.peers.set(from, p);
     }
     return p;
@@ -102,6 +126,7 @@ export class SignalReceiver {
 
   private consume(peer: PeerState, env: SignalEnvelope): ReceiveOutcome {
     peer.expected = env.seq + 1;
+    peer.resumed = false;
     this.remember(env.msg_id);
     if (env.pair_epoch < peer.epoch) return 'stale-epoch';
     peer.epoch = env.pair_epoch;
